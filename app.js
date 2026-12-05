@@ -217,7 +217,7 @@
       h('div', null, h('b', null, (r.contacts && r.contacts.name) || 'Unknown'), ' ', r.summary || ''),
       h('div', { class: 'w' }, lbl(r.channel), r.direction ? ' · ' + (r.direction === 'in' ? 'from client' : 'to client') : '', ' · ', dt(r.created_at)))))
       : h('div', { class: 'empty' }, 'Nothing yet. Messages from the WhatsApp bot and calls will show here.');
-    return h('div', null, top('Overview', newLeadBtn()),
+    return h('div', null, top('Overview', h('button', { class: 'btn', onclick: () => openRecordSale() }, '+ Record a sale'), newLeadBtn()),
       h('div', { class: 'kpis' },
         kpi('New leads this month', k.leads_this_month), kpi('Open deals', k.open_deals),
         kpi('Money in this month', money(k.revenue_this_month)),
@@ -449,16 +449,70 @@
   function closeModal() { clear(modalRoot); }
   window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
 
+  // ---------- record a sale (one form per receipt) ----------
+  function openRecordSale(keep) {
+    keep = keep || {};
+    const today = new Date(); today.setMinutes(today.getMinutes() - today.getTimezoneOffset());
+    const date = h('input', { type: 'date', value: keep.date || today.toISOString().slice(0, 10), max: today.toISOString().slice(0, 10) });
+    const rno = h('input', { placeholder: 'e.g. 0457' });
+    const name = h('input', { placeholder: 'Customer name' }), phone = h('input', { placeholder: 'Optional' });
+    const svc = h('select', null, options(SERVICES, keep.service || 'laptop_repair'));
+    const what = h('input', { placeholder: 'e.g. Replaced HP screen' });
+    const amount = h('input', { type: 'number', min: '0.01', step: '0.01' });
+    const method = h('select', null, options(['cash', 'bank_transfer', 'card', 'online', 'other'], keep.method || 'cash'));
+    const src = h('select', null, options(SOURCES, keep.source || 'walk_in'));
+    const err = h('div', { class: 'err' });
+    const done = h('div', { class: 'muted' }, keep.count ? keep.count + ' receipt' + (keep.count === 1 ? '' : 's') + ' saved this session.' : '');
+    async function save(again) {
+      err.textContent = '';
+      const amt = Number(amount.value);
+      if (!date.value) { err.textContent = 'Enter the date on the receipt.'; return; }
+      if (!(amt > 0)) { err.textContent = 'Enter the amount.'; return; }
+      if (!name.value.trim() && !phone.value.trim()) { err.textContent = 'Enter the customer name (or phone).'; return; }
+      const when = new Date(date.value + 'T12:00:00').toISOString();
+      if (rno.value.trim()) {
+        const dup = await sb.from('payments').select('id').ilike('receipt_no', rno.value.trim()).maybeSingle().then(check);
+        if (dup) { err.textContent = 'Receipt ' + rno.value.trim() + ' is already entered.'; return; }
+      }
+      const ph = normPhone(phone.value);
+      let contactId = null;
+      if (ph) { const f = await sb.from('contacts').select('id').eq('phone', ph).maybeSingle().then(check); if (f) contactId = f.id; }
+      if (!contactId) {
+        const c = await sb.from('contacts').insert({ name: name.value.trim() || null, phone: ph, source: src.value, created_at: when }).select('id').single().then(check);
+        contactId = c.id;
+      }
+      const repair = svc.value.endsWith('_repair');
+      const deal = await sb.from('deals').insert({ contact_id: contactId, pipeline: repair ? 'repair' : 'sales', service: svc.value,
+        stage: repair ? 'collected' : 'won', value_ttd: amt, title: what.value.trim() || lbl(svc.value), created_at: when, closed_at: when,
+        last_activity_at: when }).select('id').single().then(check);
+      if (repair) await sb.from('repairs').insert({ deal_id: deal.id, device_type: svc.value.replace('_repair', ''), fault: what.value.trim() || null }).then(check);
+      await sb.from('payments').insert({ deal_id: deal.id, amount_ttd: amt, kind: repair ? 'repair' : 'full', method: method.value,
+        paid_at: when, receipt_no: rno.value.trim() || null, note: 'From receipt book' }).then(check);
+      const next = { date: date.value, service: svc.value, method: method.value, source: src.value, count: (keep.count || 0) + 1 };
+      toast('Receipt saved');
+      if (again) openRecordSale(next); else { closeModal(); go(currentView); }
+    }
+    modal(h('div', null, h('h2', null, 'Record a sale'),
+      h('p', { class: 'muted' }, 'One receipt from the book. Saves the customer, the job and the payment together.'),
+      h('div', { class: 'form-grid' }, field('Date on receipt', date), field('Receipt no.', rno), field('Customer name', name), field('Phone', phone),
+        field('Service', svc), field('Amount (TT$)', amount), field('What was done', what, true), field('Paid via', method), field('How they found you', src)),
+      err, h('div', { class: 'actions' },
+        h('button', { class: 'btn primary', onclick: () => save(true) }, 'Save and add next'),
+        h('button', { class: 'btn', onclick: () => save(false) }, 'Save and close')), done));
+    setTimeout(() => (keep.count ? rno : date).focus(), 50);
+  }
+
   // ---------- payments ----------
   async function viewPayments() {
-    const rows = await sb.from('payments').select('id,amount_ttd,kind,method,paid_at,receipt_url,deal_id,deals(title,service,contacts(name,phone))')
+    const rows = await sb.from('payments').select('id,amount_ttd,kind,method,paid_at,receipt_url,receipt_no,deal_id,deals(title,service,contacts(name,phone))')
       .order('paid_at', { ascending: false }).limit(300).then(check);
     const total = rows.reduce((a, p) => a + Number(p.amount_ttd), 0);
-    return h('div', null, top('Payments', h('span', { class: 'muted' }, 'Showing ', rows.length, ' payments, ', money(total))),
+    return h('div', null, top('Payments', h('span', { class: 'muted' }, 'Showing ', rows.length, ' payments, ', money(total)),
+        h('button', { class: 'btn primary', onclick: () => openRecordSale() }, '+ Record a sale')),
       h('div', { class: 'panel' }, rows.length ? h('table', null,
-        h('tr', null, ['Date', 'Client', 'For', 'Type', 'Paid via', 'Amount'].map((t) => h('th', { class: t === 'Amount' ? 'num' : null }, t))),
+        h('tr', null, ['Date', 'Receipt', 'Client', 'For', 'Type', 'Paid via', 'Amount'].map((t) => h('th', { class: t === 'Amount' ? 'num' : null }, t))),
         rows.map((p) => h('tr', { class: 'click', onclick: () => openDeal(p.deal_id) },
-          h('td', null, d(p.paid_at)), h('td', null, (p.deals && p.deals.contacts && (p.deals.contacts.name || p.deals.contacts.phone)) || ''),
+          h('td', null, d(p.paid_at)), h('td', null, p.receipt_no || ''), h('td', null, (p.deals && p.deals.contacts && (p.deals.contacts.name || p.deals.contacts.phone)) || ''),
           h('td', null, (p.deals && (p.deals.title || lbl(p.deals.service))) || ''), h('td', null, lbl(p.kind)), h('td', null, lbl(p.method)),
           h('td', { class: 'num' }, money(p.amount_ttd))))) : h('div', { class: 'empty' }, 'No payments recorded yet.')));
   }
